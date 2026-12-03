@@ -44,7 +44,8 @@ CACHE_TTL = 300          # seconds before the node answer is re-asked
 MISS_RETRY = 60          # sooner when no node listed this Mac (just roamed)
 RSSI_JUMP = 12           # dB change treated as a probable roam
 REQ_TIMEOUT = 6          # per HTTP request to the Deco
-HARD_DEADLINE = 25       # whole helper, so a wedged Deco can never pile up runs
+LOGIN_TIMEOUT = 50       # the Deco login routinely takes 20-35s (measured 2026-12-02)
+HARD_DEADLINE = 75       # whole helper, so a wedged Deco can never pile up runs
 PING_COUNT = 5
 PLUGIN = os.environ.get("DECO_PLUGIN", "")
 EXIT_NODE = "hass"       # Tailscale exit node when away; none at home
@@ -237,8 +238,9 @@ def query_deco(me_ids, hint):
     pw = password()
     if not pw:
         raise RuntimeError("no Deco password in keychain (service 'deco')")
-    c = TPLinkDecoClient(HOST, pw, timeout=REQ_TIMEOUT)
+    c = TPLinkDecoClient(HOST, pw, timeout=LOGIN_TIMEOUT)
     c.authorize()
+    c.timeout = REQ_TIMEOUT
     try:
         # Plain request() rather than the client's private helpers, which come
         # and go between library releases.
