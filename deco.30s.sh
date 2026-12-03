@@ -28,7 +28,7 @@ export DECO_PLUGIN="$SELF"
 CACHE_DIR="${TMPDIR:-/tmp}/xbar-deco.$(id -u)"
 LOCK="$CACHE_DIR/run.lock"
 LAST_FILE="$CACHE_DIR/last_output.txt"
-LOCK_STALE=85
+LOCK_STALE=215
 
 mkdir -p "$CACHE_DIR" 2>/dev/null
 
@@ -75,7 +75,7 @@ trap 'exit 143' INT TERM
 if "$UV" run --quiet --script "$HELPER" > "$LAST_FILE.tmp" 2> "$CACHE_DIR/stderr.log" && [ -s "$LAST_FILE.tmp" ]; then
     mv -f "$LAST_FILE.tmp" "$LAST_FILE"
     cat "$LAST_FILE"
-elif [ -s "$LAST_FILE" ] && [ "$(( $(date +%s) - $(stat -f %m "$LAST_FILE" 2>/dev/null || echo 0) ))" -lt 180 ]; then
+elif [ -s "$LAST_FILE" ] && [ "$(( $(date +%s) - $(stat -f %m "$LAST_FILE" 2>/dev/null || echo 0) ))" -lt 300 ]; then
     # Helper died (deadline, brief hiccup): keep recent answer rather than blank.
     cat "$LAST_FILE"
 else

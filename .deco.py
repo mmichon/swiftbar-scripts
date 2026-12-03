@@ -43,9 +43,9 @@ HOST = "http://10.0.0.1"
 CACHE_TTL = 300          # seconds before the node answer is re-asked
 MISS_RETRY = 60          # sooner when no node listed this Mac (just roamed)
 RSSI_JUMP = 12           # dB change treated as a probable roam
-REQ_TIMEOUT = 6          # per HTTP request to the Deco
-LOGIN_TIMEOUT = 50       # the Deco login routinely takes 20-35s (measured 2026-12-02)
-HARD_DEADLINE = 75       # whole helper, so a wedged Deco can never pile up runs
+REQ_TIMEOUT = 50         # per HTTP request; login/device_list/client_list routinely take 10-40s
+LOGOUT_TIMEOUT = 5       # best-effort logout once we already have the answer
+HARD_DEADLINE = 200      # whole helper, so a wedged Deco can never pile up runs
 PING_COUNT = 5
 PLUGIN = os.environ.get("DECO_PLUGIN", "")
 EXIT_NODE = "hass"       # Tailscale exit node when away; none at home
@@ -238,9 +238,12 @@ def query_deco(me_ids, hint):
     pw = password()
     if not pw:
         raise RuntimeError("no Deco password in keychain (service 'deco')")
-    c = TPLinkDecoClient(HOST, pw, timeout=LOGIN_TIMEOUT)
+    c = TPLinkDecoClient(HOST, pw, timeout=REQ_TIMEOUT)
+    # One generous attempt per call rather than tplinkrouterc6u's 3x retry
+    # (which would burn 150s on a single hung endpoint); client_list has its
+    # own retry loop below.
+    c._RETRY_MAX = 0
     c.authorize()
-    c.timeout = REQ_TIMEOUT
     try:
         # Plain request() rather than the client's private helpers, which come
         # and go between library releases.
@@ -282,6 +285,7 @@ def query_deco(me_ids, hint):
             raise RuntimeError(f"not found; no answer from {', '.join(n['name'] for n in failed)}")
         return nodes, None, ""
     finally:
+        c.timeout = LOGOUT_TIMEOUT
         try:
             c.logout()
         except Exception:
