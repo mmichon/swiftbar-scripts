@@ -28,7 +28,7 @@ export DECO_PLUGIN="$SELF"
 CACHE_DIR="${TMPDIR:-/tmp}/xbar-deco.$(id -u)"
 LOCK="$CACHE_DIR/run.lock"
 LAST_FILE="$CACHE_DIR/last_output.txt"
-LOCK_STALE=215
+LOCK_STALE=250
 
 mkdir -p "$CACHE_DIR" 2>/dev/null
 
