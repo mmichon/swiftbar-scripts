@@ -49,6 +49,7 @@ HARD_DEADLINE = 240      # whole helper (a cold run asking all 3 nodes took 195s
 PING_COUNT = 5
 PLUGIN = os.environ.get("DECO_PLUGIN", "")
 EXIT_NODE = "hass"       # Tailscale exit node when away; none at home
+BSSID_SHORTCUT = "Get BSSID"  # optional macOS Shortcut (Get Network Details -> BSSID) to bypass Deco client_list
 
 CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"xbar-deco.{os.getuid()}")
 STATE = os.path.join(CACHE_DIR, "state.json")
@@ -70,6 +71,7 @@ def radio():
         return {"mac": (i.hardwareAddress() or "").upper().replace(":", "-"), "associated": False}
     return {
         "mac": (i.hardwareAddress() or "").upper().replace(":", "-"),
+        "bssid": norm_mac(i.bssid()),
         "associated": True,
         "rssi": i.rssiValue(),
         "noise": i.noiseMeasurement(),
@@ -78,6 +80,55 @@ def radio():
         "band": BANDS.get(ch.channelBand(), "?"),
         "width": WIDTHS.get(ch.channelWidth(), 0),
     }
+
+
+def norm_mac(s):
+    """Normalize a colon- or hyphen-separated MAC/BSSID to AA-BB-CC-DD-EE-FF."""
+    parts = re.split(r"[:-]", (s or "").strip().upper())
+    if len(parts) != 6 or not all(re.fullmatch(r"[0-9A-F]{1,2}", p) for p in parts):
+        return None
+    return "-".join(p.zfill(2) for p in parts)
+
+
+def local_bssid(r):
+    """Active AP BSSID via CoreWLAN or the optional macOS Shortcut, or None.
+
+    macOS redacts BSSID from CLI processes (including sudo wdutil info), but the
+    Apple-signed Shortcuts app can read it via 'Get Network Details -> BSSID'.
+    """
+    if r.get("bssid"):
+        return r["bssid"]
+    try:
+        p = subprocess.run(
+            ["/usr/bin/shortcuts", "run", BSSID_SHORTCUT,
+             "--output-type", "public.plain-text", "--output-path", "-"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    return norm_mac(p.stdout) if p.returncode == 0 else None
+
+
+def match_bssid(nodes, bssid):
+    """Return the Deco node MAC whose AP BSSID matches bssid, or None.
+
+    Matches exact bssid_2g/bssid_5g/bssid_6g from device_list first, then falls
+    back to a unique match on octets 1..4 (covers 6 GHz / guest / IoT VAPs that
+    share the node's radio prefix with a different local bit or last nibble).
+    """
+    if not bssid or not nodes:
+        return None
+    for n in nodes:
+        if bssid in (n.get("bssids") or ()):
+            return n["mac"]
+    mid = bssid.split("-")[1:5]
+    if len(mid) != 4:
+        return None
+    hits = [
+        n["mac"] for n in nodes
+        if any(m.split("-")[1:5] == mid for m in [n.get("mac", ""), *(n.get("bssids") or ())])
+    ]
+    return hits[0] if len(hits) == 1 else None
 
 
 def gateway_ping():
@@ -232,7 +283,7 @@ def identity(r):
     return macs - {"02-00-00-00-00-00", ""}, ip
 
 
-def query_deco(me_ids, hint):
+def query_deco(me_ids, hint, bssid=None):
     """Return (nodes, current_node_mac, deco_band) from the controller."""
     from tplinkrouterc6u.client.deco import TPLinkDecoClient
     pw = password()
@@ -257,7 +308,18 @@ def query_deco(me_ids, hint):
             "role": n.get("role", ""),
             "online": n.get("group_status") == "connected" and n.get("inet_status") == "online",
             "backhaul": backhaul(n),
+            "bssids": sorted({
+                m for k, v in n.items()
+                if k.startswith("bssid_") and not k.startswith("bssid_sta_")
+                and (m := norm_mac(v))
+            }),
         } for n in raw]
+        # If the local BSSID already identifies which Deco we are associated
+        # with, skip the slow per-node client_list calls (30-47s each, and Deco
+        # firmware sometimes omits active clients from client_list altogether).
+        cur_by_bssid = match_bssid(nodes, bssid)
+        if cur_by_bssid:
+            return nodes, cur_by_bssid, ""
         # Ask the last known node first: almost every refresh ends after one call.
         # A node that does not answer is skipped so it cannot hide the answer
         # from the others, then retried once at the end: satellites sometimes
@@ -355,6 +417,15 @@ def main():
         return
 
     s = load_state()
+    bssid = local_bssid(r)
+    bssid_cur = match_bssid(s.get("nodes", []), bssid)
+    if bssid_cur:
+        fp = {k: r[k] for k in ("band", "channel", "rssi")}
+        if s.get("current") != bssid_cur or s.get("fp") != fp:
+            s["current"] = bssid_cur
+            s["fp"] = fp
+            save_state(s)
+
     err = None
     stale = time.time() - s.get("checked", 0) > CACHE_TTL
     # After a rejected password, only a manual Refresh tries again: the Deco
@@ -362,12 +433,15 @@ def main():
     # included) once they run out, so the bad password must not be replayed.
     # Right after a roam the new node can take a while to list this Mac, so a
     # miss is re-asked after MISS_RETRY instead of being cached for CACHE_TTL.
+    # When local_bssid() already identifies the node, roams resolve locally and
+    # the controller only needs refreshing every CACHE_TTL for node health.
+    need_bssids = bool(bssid and s.get("nodes") and not any(n.get("bssids") for n in s["nodes"]))
     missed = s.get("nodes") and not s.get("current") and not s.get("error") \
         and time.time() - s.get("checked", 0) > MISS_RETRY
-    due = stale or missed or roamed(r, s.get("fp"))
+    due = stale or need_bssids or (not bssid_cur and (missed or roamed(r, s.get("fp"))))
     if force or (due and not s.get("auth_failed")):
         try:
-            nodes, cur, dband = query_deco(identity(r), s.get("current"))
+            nodes, cur, dband = query_deco(identity(r), s.get("current"), bssid=bssid)
             s = {"nodes": nodes, "current": cur, "deco_band": dband, "checked": time.time(),
                  "fp": {k: r[k] for k in ("band", "channel", "rssi")}}
             save_state(s)
@@ -415,6 +489,8 @@ def main():
     print(f"Connected to: {name}" + (f" ({cur['model']}, {cur['ip']})" if cur else ""))
     if nodes and not cur and not s.get("error"):
         print("This Mac is not in any Deco's client list | color=#e67e22")
+        if bssid is None:
+            print(f"Tip: add '{BSSID_SHORTCUT}' Shortcut (Get Network Details → BSSID)")
     print(f"Band: {r['band']} GHz · ch {r['channel']} · {r['width']} MHz")
     snr = r["rssi"] - r["noise"]
     print(f"Signal: {r['rssi']} dBm · SNR {snr} dB")
